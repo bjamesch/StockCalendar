@@ -400,3 +400,12 @@ puzzling out of context.
     fill/colored-segments/highlight-dot-and-star plotting logic out of
     `draw_history_chart()` into `_draw_value_line()` so both charts use
     the same code rather than duplicating it.
+12. **Savings history chart + Pi RAM optimizations (v1.6.0)**: added
+    `cash_history.py` so the 30-day chart uses the correct cash and share
+    count for each date (step jumps and +NT$ income markers when allowance
+    is added via `web_edit.py`); fixed the chart x-axis to a calendar
+    window from (today−30) through today. Separated the physical redraw
+    path from data-only cron ticks so skip-redraw runs avoid loading PIL
+    and the GPIO/SPI e-paper drivers (~30–50 MB saved on most ticks);
+    reused the e-paper palette buffer, coarsened chart stipple dots, and
+    tightened photo-mode image handling.

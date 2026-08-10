@@ -1,6 +1,6 @@
 # StockCalendar
 
-**v1.5.0** — 2026-08-09
+**v1.6.0** — 2026-08-10
 
 ![StockCalendar running on the physical panel](images/device.jpg)
 
@@ -89,6 +89,7 @@ work: see **[BATTERY_OPTIMIZATION.md](BATTERY_OPTIMIZATION.md)**.
 
 ```
 dashboard.py           # main entrypoint: fetch data, compose image, push to panel
+cash_history.py        # dated cash/share snapshots for the savings history chart
 stock_source.py        # live/intraday stock quote (TWSE + Yahoo Finance fallback)
 stock_history.py       # ~30 trading days of daily closes
 weather_source.py      # current + 7-day forecast (Taiwan CWA)

@@ -17,20 +17,18 @@ import math
 import re
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lib import epd7in3e
 import battery_source
+import cash_history
 import stock_source
 import stock_history
 import weather_source
 
-__version__ = "1.5.0"
-__version_date__ = "2026-08-09"
+__version__ = "1.6.0"
+__version_date__ = "2026-08-10"
 
 FONT_DIR = Path("/usr/share/fonts/truetype/quicksand")
 FONT_BOLD = FONT_DIR / "Quicksand-Bold.ttf"
@@ -84,7 +82,7 @@ def load_erin_savings():
     return _DEFAULT_ERIN_CASH_NT, _DEFAULT_ERIN_TSMC_SHARES
 
 
-ERIN_CASH_NT, ERIN_TSMC_SHARES = load_erin_savings()
+ERIN_CASH_NT, ERIN_TSMC_SHARES = _DEFAULT_ERIN_CASH_NT, _DEFAULT_ERIN_TSMC_SHARES
 
 RED = (255, 0, 0)
 BLUE = (0, 0, 255)
@@ -105,6 +103,7 @@ def should_clear_today(now):
 
 
 def load_fonts():
+    from PIL import ImageFont
     return {
         # Erin's Savings panel (main, large)
         "panel_title": ImageFont.truetype(str(FONT_BOLD), 28),
@@ -317,7 +316,9 @@ def _draw_value_line(draw, pts, values, plot_left, plot_right, plot_bottom):
     # possible on this 6-color panel, so this is a light dot-texture "hill"
     # rather than a solid wash, matching the dotted-gridline style already
     # used elsewhere in this chart.
-    fill_step_x, fill_step_y = 6, 7
+    # Coarser steps = fewer draw.point() calls and less RAM churn on the Pi;
+    # still reads as a light stipple on the 6-color panel at arm's length.
+    fill_step_x, fill_step_y = 9, 10
     gx = plot_left
     while gx < plot_right:
         gy = curve_y_at(gx) + fill_step_y
@@ -352,13 +353,45 @@ def _draw_value_line(draw, pts, values, plot_left, plot_right, plot_bottom):
         _draw_star(draw, latest_x, latest_y - latest_r - 10, 8)
 
 
-def draw_history_chart(draw, box, rows, share_count, f_label, base_cash=0):
+def _draw_income_marker(draw, x, y, delta_nt, f_label):
+    """Small upward marker when cash (allowance/income) was added on this date."""
+    label = f"+NT${delta_nt:,}"
+    tw = draw.textlength(label, font=f_label)
+    ty = y - f_label.size - 14
+    tri_h = 6
+    draw.polygon([(x, ty - tri_h), (x - 5, ty), (x + 5, ty)], fill=YELLOW)
+    draw.text((x - tw / 2, ty + 1), label, font=f_label, fill=BLACK)
+
+
+def draw_history_chart(draw, box, rows, f_label, cash_changes=None, now=None, today_close=None):
     x0_outer, y0, x1, y1 = box
-    if len(rows) < 2:
+    now = now or datetime.now()
+    today_str = now.strftime("%Y-%m-%d")
+    window_start = now.date() - timedelta(days=30)
+    start_str = window_start.isoformat()
+
+    chart_rows = [r for r in rows if start_str <= r["date"] <= today_str]
+    chart_rows.sort(key=lambda r: r["date"])
+
+    if today_close is not None:
+        if chart_rows and chart_rows[-1]["date"] == today_str:
+            chart_rows[-1] = {"date": today_str, "close": today_close}
+        else:
+            chart_rows.append({"date": today_str, "close": today_close})
+
+    if len(chart_rows) < 2:
         draw.text((x0_outer, y0 + (y1 - y0) / 2 - 8), "History unavailable", font=f_label, fill=BLACK)
         return
 
-    values = [base_cash + r["close"] * share_count for r in rows]
+    cash_changes = cash_changes if cash_changes is not None else cash_history.load_changes()
+    income_by_date = cash_history.income_deltas_by_date(cash_changes)
+    row_dates = [r["date"] for r in chart_rows]
+    savings = cash_history.savings_on_dates(row_dates, cash_changes)
+    values = [
+        cash + r["close"] * shares
+        for (cash, shares), r in zip(savings, chart_rows)
+    ]
+    cash_by_date = [cash for cash, _ in savings]
     lo, hi = min(values), max(values)
     if hi == lo:
         hi = lo + 1
@@ -378,10 +411,11 @@ def draw_history_chart(draw, box, rows, share_count, f_label, base_cash=0):
     def py(v):
         return plot_bottom - (v - lo) / (hi - lo) * (plot_bottom - plot_top)
 
-    def px(i):
-        return plot_left + i * (plot_right - plot_left) / (len(rows) - 1)
+    def px_for_date(date_str):
+        offset = (datetime.strptime(date_str, "%Y-%m-%d").date() - window_start).days
+        return plot_left + offset / 30 * (plot_right - plot_left)
 
-    pts = [(px(i), py(v)) for i, v in enumerate(values)]
+    pts = [(px_for_date(r["date"]), py(v)) for r, v in zip(chart_rows, values)]
 
     # Y-axis: a labeled, dotted gridline at each of the 5 tick values.
     for k in range(n_y_ticks):
@@ -393,22 +427,27 @@ def draw_history_chart(draw, box, rows, share_count, f_label, base_cash=0):
         label = y_labels[k]
         draw.text((x0_outer, gy - f_label.size / 2), label, font=f_label, fill=BLACK)
 
-    # X-axis: a labeled, dotted gridline at up to 5 evenly-spaced dates.
-    n_x_ticks = min(5, len(rows))
-    tick_indices = sorted({round(i * (len(rows) - 1) / (n_x_ticks - 1)) for i in range(n_x_ticks)})
+    # X-axis: evenly spaced calendar ticks from (today-30) through today.
+    n_x_ticks = 5
     tick_y = plot_bottom + row_h
-    for i in tick_indices:
-        gx = px(i)
+    for k in range(n_x_ticks):
+        tick_date = window_start + timedelta(days=round(k * 30 / (n_x_ticks - 1)))
+        gx = plot_left + k * (plot_right - plot_left) / (n_x_ticks - 1)
         gy = plot_top
         while gy < plot_bottom:
             draw.line((gx, gy, gx, min(gy + 3, plot_bottom)), fill=BLACK, width=1)
             gy += 9
-        date_label = rows[i]["date"][5:]
+        date_label = tick_date.strftime("%m-%d")
         dl_w = draw.textlength(date_label, font=f_label)
         draw.text((min(max(gx - dl_w / 2, plot_left), plot_right - dl_w), tick_y),
                   date_label, font=f_label, fill=BLACK)
 
     _draw_value_line(draw, pts, values, plot_left, plot_right, plot_bottom)
+
+    for i, row in enumerate(chart_rows):
+        delta = income_by_date.get(row["date"])
+        if delta and i > 0 and cash_by_date[i] > cash_by_date[i - 1]:
+            _draw_income_marker(draw, pts[i][0], pts[i][1], delta, f_label)
 
 
 TRADING_START_MIN = 9 * 60
@@ -544,7 +583,7 @@ def draw_card(draw, box, padding=6, radius=10, pad_top=None):
                             radius=radius, outline=BLACK, width=1)
 
 
-def draw_erin_panel(draw, box, stock, history_rows, now, fonts, chart_mode="history"):
+def draw_erin_panel(draw, box, stock, history_rows, now, fonts, chart_mode="history", cash_changes=None):
     x0, y0, x1, y1 = box
     y = y0
 
@@ -636,8 +675,8 @@ def draw_erin_panel(draw, box, stock, history_rows, now, fonts, chart_mode="hist
         draw_intraday_chart(draw, chart_box, intraday_date, intraday_samples, today_str,
                             fonts["chart_label"])
     else:
-        draw_history_chart(draw, chart_box, history_rows, ERIN_TSMC_SHARES, fonts["chart_label"],
-                            base_cash=ERIN_CASH_NT)
+        draw_history_chart(draw, chart_box, history_rows, fonts["chart_label"],
+                            cash_changes=cash_changes, now=now, today_close=display_price)
 
 
 def get_wifi_ip():
@@ -656,8 +695,10 @@ def get_wifi_ip():
     return match.group(1) if match else None
 
 
-def build_image(width, height, now, stock, history_rows, weather, battery_percent, chart_mode="history"):
-    img = Image.new("RGB", (width, height), (255, 255, 255))
+def build_image(width, height, now, stock, history_rows, weather, battery_percent, chart_mode="history",
+                cash_changes=None):
+    from PIL import Image, ImageDraw
+    img = Image.new("RGB", (width, height), WHITE)
     draw = ImageDraw.Draw(img)
     fonts = load_fonts()
     margin = 20
@@ -670,7 +711,7 @@ def build_image(width, height, now, stock, history_rows, weather, battery_percen
         draw.text((width - margin - tw, 4), text, font=fonts["battery"], fill=BLACK)
 
     erin_box = (margin, content_top, 566, height - margin)
-    draw_erin_panel(draw, erin_box, stock, history_rows, now, fonts, chart_mode)
+    draw_erin_panel(draw, erin_box, stock, history_rows, now, fonts, chart_mode, cash_changes)
 
     sidebar_x0, sidebar_x1 = 588, width - margin
     calendar_box = (sidebar_x0, content_top, sidebar_x1, 208)
@@ -725,11 +766,62 @@ def build_photo_image(width, height, photo_path):
     """Crops/scales a photo to fill the panel exactly (cropping any excess
     rather than letterboxing), then applies the same physical-mount
     rotation build_image() uses."""
-    img = ImageOps.exif_transpose(Image.open(photo_path)).convert("RGB")
-    img = ImageOps.fit(img, (width, height), method=Image.LANCZOS)
+    from PIL import Image, ImageOps
+    with Image.open(photo_path) as src:
+        img = ImageOps.exif_transpose(src).convert("RGB")
+    # BILINEAR uses less RAM/CPU than LANCZOS; fine at e-paper resolution.
+    img = ImageOps.fit(img, (width, height), method=Image.BILINEAR)
     if PANEL_ROTATION_DEGREES:
         img = img.rotate(PANEL_ROTATION_DEGREES)
     return img
+
+
+def _render_panel(now, today_str, is_new_day, weather, stock):
+    """Physical redraw path only -- imports PIL/gpio drivers here so skip-
+    redraw cron ticks avoid loading them (~30-50 MB on a Pi Zero)."""
+    import gc
+    from lib import epd7in3e
+
+    global ERIN_CASH_NT, ERIN_TSMC_SHARES
+    ERIN_CASH_NT, ERIN_TSMC_SHARES = load_erin_savings()
+
+    history_rows = stock_history.load_history(today_str, now)
+    earliest_history = history_rows[0]["date"] if history_rows else None
+    cash_history.ensure_seeded(ERIN_CASH_NT, ERIN_TSMC_SHARES, earliest_history)
+    recorded_cash = cash_history.cash_on_date(today_str)
+    recorded_shares = cash_history.shares_on_date(today_str)
+    if recorded_cash != ERIN_CASH_NT or recorded_shares != ERIN_TSMC_SHARES:
+        cash_history.record_change(recorded_cash, ERIN_CASH_NT, recorded_shares, ERIN_TSMC_SHARES)
+    cash_changes = cash_history.load_changes()
+    battery_percent = battery_source.get_battery_percent()
+
+    chart_mode = toggle_chart_mode()
+    display_mode = toggle_display_mode()
+
+    epd = epd7in3e.EPD()
+    img = None
+    if display_mode == "photo" and PHOTOS_DIR.exists():
+        photo_path = next(PHOTOS_DIR.glob("*"), None)
+        if photo_path is not None:
+            logging.info("Rendering full-screen photo for %s (%s)", now.isoformat(), photo_path.name)
+            img = build_photo_image(epd.width, epd.height, photo_path)
+    if img is None:
+        logging.info("Rendering dashboard for %s (chart_mode=%s)", now.isoformat(), chart_mode)
+        img = build_image(epd.width, epd.height, now, stock, history_rows, weather, battery_percent, chart_mode,
+                          cash_changes)
+
+    epd.init()
+    if is_new_day:
+        logging.info("Daily Clear() (first redraw of %s)", today_str)
+        epd.Clear()
+        LAST_CLEAR_FILE.write_text(today_str)
+    else:
+        logging.info("Skipping Clear(); already cleared today")
+    epd.display(epd.getbuffer(img))
+    del img
+    gc.collect()
+    logging.info("sleeping display")
+    epd.sleep()
 
 
 def main(force=False):
@@ -744,10 +836,9 @@ def main(force=False):
     today_str = now.strftime("%Y-%m-%d")
     is_new_day, _ = should_clear_today(now)
 
+    # Always refresh network-backed caches (cheap when already cached today).
     weather = weather_source.load_weather(today_str)
     stock = stock_source.get_stock_state(now)
-    history_rows = stock_history.load_history(today_str, now)
-    battery_percent = battery_source.get_battery_percent()
 
     # force=True (the @reboot cron entry) skips the minute-0/30 throttle so
     # the panel always shows current data right after power-up, instead of
@@ -756,28 +847,7 @@ def main(force=False):
         logging.info("Data updated; skipping panel redraw this tick")
         return
 
-    chart_mode = toggle_chart_mode()
-    display_mode = toggle_display_mode()
-    photo_files = sorted(PHOTOS_DIR.glob("*")) if PHOTOS_DIR.exists() else []
-
-    epd = epd7in3e.EPD()
-    if display_mode == "photo" and photo_files:
-        logging.info("Rendering full-screen photo for %s (%s)", now.isoformat(), photo_files[0].name)
-        img = build_photo_image(epd.width, epd.height, photo_files[0])
-    else:
-        logging.info("Rendering dashboard for %s (chart_mode=%s)", now.isoformat(), chart_mode)
-        img = build_image(epd.width, epd.height, now, stock, history_rows, weather, battery_percent, chart_mode)
-
-    epd.init()
-    if is_new_day:
-        logging.info("Daily Clear() (first redraw of %s)", today_str)
-        epd.Clear()
-        LAST_CLEAR_FILE.write_text(today_str)
-    else:
-        logging.info("Skipping Clear(); already cleared today")
-    epd.display(epd.getbuffer(img))
-    logging.info("sleeping display")
-    epd.sleep()
+    _render_panel(now, today_str, is_new_day, weather, stock)
 
 
 if __name__ == "__main__":
