@@ -25,6 +25,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib import epd7in3e
 import battery_source
+import cash_history
 import stock_source
 import stock_history
 import weather_source
@@ -352,13 +353,26 @@ def _draw_value_line(draw, pts, values, plot_left, plot_right, plot_bottom):
         _draw_star(draw, latest_x, latest_y - latest_r - 10, 8)
 
 
-def draw_history_chart(draw, box, rows, share_count, f_label, base_cash=0):
+def _draw_income_marker(draw, x, y, delta_nt, f_label):
+    """Small upward marker when cash (allowance/income) was added on this date."""
+    label = f"+NT${delta_nt:,}"
+    tw = draw.textlength(label, font=f_label)
+    ty = y - f_label.size - 14
+    tri_h = 6
+    draw.polygon([(x, ty - tri_h), (x - 5, ty), (x + 5, ty)], fill=YELLOW)
+    draw.text((x - tw / 2, ty + 1), label, font=f_label, fill=BLACK)
+
+
+def draw_history_chart(draw, box, rows, share_count, f_label, cash_changes=None):
     x0_outer, y0, x1, y1 = box
     if len(rows) < 2:
         draw.text((x0_outer, y0 + (y1 - y0) / 2 - 8), "History unavailable", font=f_label, fill=BLACK)
         return
 
-    values = [base_cash + r["close"] * share_count for r in rows]
+    cash_changes = cash_changes if cash_changes is not None else cash_history.load_changes()
+    income_by_date = cash_history.income_deltas_by_date(cash_changes)
+    cash_by_date = [cash_history.cash_on_date(r["date"], cash_changes) for r in rows]
+    values = [cash + r["close"] * share_count for cash, r in zip(cash_by_date, rows)]
     lo, hi = min(values), max(values)
     if hi == lo:
         hi = lo + 1
@@ -409,6 +423,11 @@ def draw_history_chart(draw, box, rows, share_count, f_label, base_cash=0):
                   date_label, font=f_label, fill=BLACK)
 
     _draw_value_line(draw, pts, values, plot_left, plot_right, plot_bottom)
+
+    for i, row in enumerate(rows):
+        delta = income_by_date.get(row["date"])
+        if delta and i > 0 and cash_by_date[i] > cash_by_date[i - 1]:
+            _draw_income_marker(draw, pts[i][0], pts[i][1], delta, f_label)
 
 
 TRADING_START_MIN = 9 * 60
@@ -544,7 +563,7 @@ def draw_card(draw, box, padding=6, radius=10, pad_top=None):
                             radius=radius, outline=BLACK, width=1)
 
 
-def draw_erin_panel(draw, box, stock, history_rows, now, fonts, chart_mode="history"):
+def draw_erin_panel(draw, box, stock, history_rows, now, fonts, chart_mode="history", cash_changes=None):
     x0, y0, x1, y1 = box
     y = y0
 
@@ -637,7 +656,7 @@ def draw_erin_panel(draw, box, stock, history_rows, now, fonts, chart_mode="hist
                             fonts["chart_label"])
     else:
         draw_history_chart(draw, chart_box, history_rows, ERIN_TSMC_SHARES, fonts["chart_label"],
-                            base_cash=ERIN_CASH_NT)
+                            cash_changes=cash_changes)
 
 
 def get_wifi_ip():
@@ -656,7 +675,8 @@ def get_wifi_ip():
     return match.group(1) if match else None
 
 
-def build_image(width, height, now, stock, history_rows, weather, battery_percent, chart_mode="history"):
+def build_image(width, height, now, stock, history_rows, weather, battery_percent, chart_mode="history",
+                cash_changes=None):
     img = Image.new("RGB", (width, height), (255, 255, 255))
     draw = ImageDraw.Draw(img)
     fonts = load_fonts()
@@ -670,7 +690,7 @@ def build_image(width, height, now, stock, history_rows, weather, battery_percen
         draw.text((width - margin - tw, 4), text, font=fonts["battery"], fill=BLACK)
 
     erin_box = (margin, content_top, 566, height - margin)
-    draw_erin_panel(draw, erin_box, stock, history_rows, now, fonts, chart_mode)
+    draw_erin_panel(draw, erin_box, stock, history_rows, now, fonts, chart_mode, cash_changes)
 
     sidebar_x0, sidebar_x1 = 588, width - margin
     calendar_box = (sidebar_x0, content_top, sidebar_x1, 208)
@@ -747,6 +767,12 @@ def main(force=False):
     weather = weather_source.load_weather(today_str)
     stock = stock_source.get_stock_state(now)
     history_rows = stock_history.load_history(today_str, now)
+    earliest_history = history_rows[0]["date"] if history_rows else None
+    cash_history.ensure_seeded(ERIN_CASH_NT, earliest_history)
+    recorded_cash = cash_history.cash_on_date(today_str)
+    if recorded_cash != ERIN_CASH_NT:
+        cash_history.record_change(recorded_cash, ERIN_CASH_NT)
+    cash_changes = cash_history.load_changes()
     battery_percent = battery_source.get_battery_percent()
 
     # force=True (the @reboot cron entry) skips the minute-0/30 throttle so
@@ -766,7 +792,8 @@ def main(force=False):
         img = build_photo_image(epd.width, epd.height, photo_files[0])
     else:
         logging.info("Rendering dashboard for %s (chart_mode=%s)", now.isoformat(), chart_mode)
-        img = build_image(epd.width, epd.height, now, stock, history_rows, weather, battery_percent, chart_mode)
+        img = build_image(epd.width, epd.height, now, stock, history_rows, weather, battery_percent, chart_mode,
+                          cash_changes)
 
     epd.init()
     if is_new_day:

@@ -7,6 +7,7 @@ stock_history.json
 weather_today.json
 stock_intraday_last.json
 erin_savings.json
+cash_history.json
 .last_clear_date
 .chart_mode
 .display_mode
