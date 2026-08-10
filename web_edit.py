@@ -19,6 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
 
+import cash_history
+
 PROJECT_DIR = Path(__file__).resolve().parent
 SAVINGS_FILE = PROJECT_DIR / "erin_savings.json"
 DASHBOARD_SCRIPT = PROJECT_DIR / "dashboard.py"
@@ -117,7 +119,9 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
 
+        old_cash_nt, _ = load_savings()
         save_savings(new_cash_nt, new_tsmc_shares)
+        cash_history.record_change(old_cash_nt, new_cash_nt)
         subprocess.Popen(["/usr/bin/python3", str(DASHBOARD_SCRIPT), "--force"],
                           cwd=str(PROJECT_DIR))
         self._send_page(
